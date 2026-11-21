@@ -1,0 +1,91 @@
+; bus.aura — aura-maintainer on the Aura bus (aura-maintainer#1, aura#5128).
+;
+; Loaded at runtime by maintainer.aura ONLY when AM_BUS_WORKSPACE=N
+; (older Aura builds have no std/bus; a static require would break them).
+; The maintainer peer attaches to the TARGET workspace's bus — the host
+; is the workspace owner (aura-perf's parent or a coordinator script).
+; Role 3 (maintainer), caps read|publish|trial|keep|rollback = 31: the
+; maintainer ACCEPTS constraints, it does not write them.
+;
+; One cycle = one bus worldline: trial opens it, the fixture evidence is
+; published as metrics + a patch record, and the verdict is bus:keep
+; (value = trial fixture score) or bus:rollback. KEEP runs the
+; coordinator's current constraint set; a rejection downgrades the cycle
+; to ROLLBACK (reason bus-constraint-rejected) — there is no local bypass.
+; Exit (finish or crash) detaches; the coordinator rolls back whatever
+; the session left pending and reclaims its loans.
+
+(require "std/bus" all:)
+
+(define *mbus-sid* #f)
+(define *mbus-ws* 0)
+(define *mbus-wl* -1)
+(define *mbus-lines* (list))
+
+(define (mbus-say! line) (set! *mbus-lines* (cons line *mbus-lines*)))
+
+(define (mbus:start ws)
+  (let ((s (bus:attach "" ws 3 31 255)))
+    (if (not (bus:ok? s))
+        (begin (mbus-say! (string-append "bus attach-failed " (bus:code s) ": " (bus:message s))) s)
+        (begin
+          (set! *mbus-sid* (car (cdr s)))
+          (set! *mbus-ws* ws)
+          (mbus-say! (string-append "bus attached ws=" (number->string ws)
+                                    " role=maintainer session=" (number->string *mbus-sid*)))
+          s))))
+
+(define (mbus:attached?) (if *mbus-sid* #t #f))
+(define (mbus:worldline) *mbus-wl*)
+
+; Open the cycle's worldline. -> id or -1 (a hard error is reported, never
+; silently skipped: an attached session that cannot trial must not KEEP).
+(define (mbus:trial)
+  (if (not *mbus-sid*)
+      -1
+      (let ((r (bus:trial *mbus-sid* 1)))
+        (if (bus:ok? r)
+            (begin (set! *mbus-wl* (car (cdr r))) *mbus-wl*)
+            (begin (mbus-say! (string-append "bus trial-failed " (bus:code r) ": " (bus:message r))) -1)))))
+
+; The cycle's evidence: metrics key = 940000 + cycle (fixture score the
+; KEEP must carry), plus a patch record naming the rebind's node.
+(define (mbus:evidence cycle-id node score)
+  (if (or (not *mbus-sid*) (< *mbus-wl* 0))
+      #f
+      (begin
+        (bus:publish *mbus-sid* (+ 940000 cycle-id) score)
+        (bus:publish-patch *mbus-sid* node 0 score *mbus-wl* 0)
+        #t)))
+
+; The verdict. KEEP runs the coordinator's constraint gate. Returns
+; "kept", "rolled", "constraint-rejected: <why>", or "no-bus".
+(define (mbus:verdict keep? score)
+  (if (or (not *mbus-sid*) (< *mbus-wl* 0))
+      "no-bus"
+      (let ((wl *mbus-wl*))
+        (set! *mbus-wl* -1)
+        (if keep?
+            (let ((r (bus:keep *mbus-sid* wl 0 score)))
+              (if (bus:ok? r)
+                  (begin (mbus-say! (string-append "bus-worldline wl=" (number->string wl) " verdict=kept")) "kept")
+                  (begin (mbus-say! (string-append "bus-worldline wl=" (number->string wl)
+                                                   " verdict=constraint-rejected: " (bus:message r)))
+                         (string-append "constraint-rejected: " (bus:message r)))))
+            (begin
+              (bus:rollback *mbus-sid* wl)
+              (mbus-say! (string-append "bus-worldline wl=" (number->string wl) " verdict=rolled"))
+              "rolled")))))
+
+; Detach: pending trials are rolled back by the coordinator, loans are
+; reclaimed, the committed evidence and the audit stay for the next tool.
+(define (mbus:finish)
+  (if (not *mbus-sid*)
+      (list "ok" 0)
+      (let ((a (bus:audit *mbus-sid* 0)))
+        (bus:detach *mbus-sid*)
+        (set! *mbus-sid* #f)
+        (mbus-say! "bus detached (host stays for perf/harness)")
+        (list "ok" (if (bus:ok? a) (car (cdr a)) -1)))))
+
+(define (mbus:lines) (reverse *mbus-lines*))

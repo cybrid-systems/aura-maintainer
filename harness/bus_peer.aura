@@ -1,0 +1,73 @@
+; bus_peer.aura — aura-maintainer repo mode's bus peer (aura-maintainer#1,
+; aura#5128). Repo mode's cycle loop is Python; this process is its bus
+; session: it attaches once as role maintainer (caps read|publish|trial|
+; keep|rollback = 31 — constraints are accepted, never written) and speaks
+; one JSON request per stdin line, one JSON reply per stdout line:
+;
+;   {"op":"trial"}                          -> {"ok":true,"wl":N}
+;   {"op":"patch","wl":N,"node":X,"value":V,"key":K}
+;                                           -> {"ok":true}   (metric K=V + patch record)
+;   {"op":"keep","wl":N,"value":V}          -> {"ok":true} | {"ok":false,"reason":"constraint-rejected: ..."}
+;   {"op":"rollback","wl":N}                -> {"ok":true}
+;   {"op":"audit","wl":N}                   -> {"ok":true,"count":N}
+;   {"op":"quit"}                           -> {"ok":true}   (detach, then exit)
+;
+; KEEP runs the coordinator's current constraint set; a rejection is
+; reported, never bypassed. EOF/crash detaches by disconnect: the
+; coordinator rolls back this session's pending trials and reclaims loans.
+
+(require "std/bus" all:)
+
+(define (say h) (display (json-encode h)) (newline))
+
+(define ws (let ((v (getenv "AM_BUS_WORKSPACE")))
+             (if (and (string? v) (string->number v)) (string->number v) 0)))
+(define s (bus:attach "" ws 3 31 255))
+(if (not (bus:ok? s))
+    (say (hash "ok" #f "reason" "attach-failed"))
+    (let ((sid (car (cdr s))))
+      (say (hash "ok" #t "session" sid))
+      (let loop ()
+        (let ((line (read-line)))
+          (if (eof-object? line)
+              (bus:detach sid)
+              (let ((req (try (json-parse line) (catch (e) #f))))
+                (if (not (hash? req))
+                    (begin (say (hash "ok" #f "reason" "bad-json")) (loop))
+                    (let ((op (hash-ref req "op" "")))
+                      (cond
+                        ((string=? op "quit")
+                         (bus:detach sid)
+                         (say (hash "ok" #t)))
+                        ((string=? op "trial")
+                         (let ((r (bus:trial sid 1)))
+                           (say (if (bus:ok? r)
+                                    (hash "ok" #t "wl" (car (cdr r)))
+                                    (hash "ok" #f "reason" (bus:code r))))
+                           (loop)))
+                        ((string=? op "patch")
+                         (let* ((wl (hash-ref req "wl" 0)) (node (hash-ref req "node" 0))
+                                (value (hash-ref req "value" 0)) (key (hash-ref req "key" 0))
+                                (r1 (bus:publish sid key value))
+                                (r2 (bus:publish-patch sid node 0 value wl 0)))
+                           (say (hash "ok" (and (bus:ok? r1) (bus:ok? r2))))
+                           (loop)))
+                        ((string=? op "keep")
+                         (let ((r (bus:keep sid (hash-ref req "wl" 0) 0 (hash-ref req "value" 0))))
+                           (say (if (bus:ok? r)
+                                    (hash "ok" #t)
+                                    (hash "ok" #f "reason"
+                                          (string-append "constraint-rejected: " (bus:message r)))))
+                           (loop)))
+                        ((string=? op "rollback")
+                         (let ((r (bus:rollback sid (hash-ref req "wl" 0))))
+                           (say (hash "ok" (bus:ok? r)))
+                           (loop)))
+                        ((string=? op "audit")
+                         (let ((r (bus:audit sid (hash-ref req "wl" 0))))
+                           (say (if (bus:ok? r)
+                                    (hash "ok" #t "count" (car (cdr r)))
+                                    (hash "ok" #f "reason" "audit-failed")))
+                           (loop)))
+                        (else
+                         (say (hash "ok" #f "reason" "unknown-op")) (loop)))))))))))

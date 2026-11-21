@@ -42,6 +42,7 @@ from harness.run import (
     save_tried,
     sha256_bytes,
 )
+from harness.bus import RepoBus
 from harness.worktree import (
     Layout,
     apply_bytes as apply_worktree,
@@ -235,7 +236,8 @@ def _finish(run_id: str, run_dir: Path, rows: list[dict], *, stopped_early: bool
     return rc
 
 
-def _one_cycle(layout: Layout, args, registry: tuple, rows: list[dict], beat: Heartbeat) -> _Cycle:
+def _one_cycle(layout: Layout, args, registry: tuple, rows: list[dict], beat: Heartbeat,
+               bus: RepoBus | None = None) -> _Cycle:
     cycle_id = next_cycle_id(rows)
     set_git_log(layout.run_dir / "cycles" / f"{cycle_id}.log")
     base = _base_sha(layout)
@@ -337,8 +339,13 @@ def _one_cycle(layout: Layout, args, registry: tuple, rows: list[dict], beat: He
         beat.write(layout.run_dir, "recorded", cycle_id, os.getpid())
         return _Cycle(_commit_row(layout, record))
 
+    # The bus worldline opens with the trial (aura-maintainer#1); the
+    # worktree apply below is the mutation it names.
+    bus_wl = bus.trial() if bus is not None and bus.attached else None
     beat.write(layout.run_dir, "arm", cycle_id, os.getpid())
     applied = apply_worktree(layout, proposed.encode("utf-8"), cycle_id=cycle_id)
+    if bus_wl is not None and not applied.ok:
+        bus.rollback()
     if not applied.ok:
         reason = applied.reason or "path-not-allowlisted"
         fresh = _broken(
@@ -350,6 +357,8 @@ def _one_cycle(layout: Layout, args, registry: tuple, rows: list[dict], beat: He
         early = reason in _IMMEDIATE or _streak(fresh) >= STREAK_LIMIT
         return _Cycle(fresh, stopped_early=early)
     beat.write(layout.run_dir, "apply", cycle_id, os.getpid())
+    if bus_wl is not None:
+        bus.patch(0, int(after_sha[:15], 16), 950000 + cycle_id)
     _crash_at("after-apply")
     try:
         live = dest.read_bytes()
@@ -358,6 +367,8 @@ def _one_cycle(layout: Layout, args, registry: tuple, rows: list[dict], beat: He
         passed = cls.oracle(text, live_text)
     except ValueError:
         restore_base(layout, raw)
+        if bus_wl is not None:
+            bus.rollback()
         _drop_pending(layout)
         return _Cycle(_broken(
             layout,
@@ -368,6 +379,8 @@ def _one_cycle(layout: Layout, args, registry: tuple, rows: list[dict], beat: He
         ))
     except UnicodeDecodeError:
         restore_base(layout, raw)
+        if bus_wl is not None:
+            bus.rollback()
         _drop_pending(layout)
         return _Cycle(_broken(
             layout,
@@ -378,6 +391,8 @@ def _one_cycle(layout: Layout, args, registry: tuple, rows: list[dict], beat: He
         ))
     except Exception:
         restore_base(layout, raw)
+        if bus_wl is not None:
+            bus.rollback()
         _drop_pending(layout)
         return _Cycle(_broken(
             layout,
@@ -389,6 +404,8 @@ def _one_cycle(layout: Layout, args, registry: tuple, rows: list[dict], beat: He
     beat.write(layout.run_dir, "oracle", cycle_id, os.getpid())
     if time.monotonic() - started > 5:
         restore_base(layout, raw)
+        if bus_wl is not None:
+            bus.rollback()
         _drop_pending(layout)
         return _Cycle(_broken(
             layout,
@@ -399,6 +416,8 @@ def _one_cycle(layout: Layout, args, registry: tuple, rows: list[dict], beat: He
         ))
     if not passed:
         restored = restore_base(layout, raw)
+        if bus_wl is not None:
+            bus.rollback()
         _drop_pending(layout)
         if not restored.ok:
             return _Cycle(_broken(
@@ -440,6 +459,8 @@ def _one_cycle(layout: Layout, args, registry: tuple, rows: list[dict], beat: He
     status = human_tree_status(layout)
     if status is not None:
         restore_base(layout, raw)
+        if bus_wl is not None:
+            bus.rollback()
         _drop_pending(layout)
         fresh = _broken(
             layout,
@@ -460,6 +481,8 @@ def _one_cycle(layout: Layout, args, registry: tuple, rows: list[dict], beat: He
         body_sha = sha256_bytes(body.encode("utf-8"))
     except ValueError:
         restore_base(layout, raw)
+        if bus_wl is not None:
+            bus.rollback()
         _drop_pending(layout)
         return _Cycle(_broken(
             layout,
@@ -468,6 +491,27 @@ def _one_cycle(layout: Layout, args, registry: tuple, rows: list[dict], beat: He
             proposal_id=cls.proposal_id,
             preimage_sha256=preimage_sha,
         ))
+    # KEEP goes through the coordinator's constraint gate before the audit
+    # row is fsynced; a rejection restores the worktree and downgrades the
+    # cycle — no local bypass (aura-maintainer#1).
+    if bus_wl is not None:
+        kept, bus_reason = bus.keep(int(after_sha[:15], 16))
+        if not kept:
+            restore_base(layout, raw)
+            _drop_pending(layout)
+            record = rollback_record(
+                run_id=layout.run_dir.name,
+                cycle_id=cycle_id,
+                reason="bus-constraint-rejected",
+                base_git_sha=base,
+                proposal_id=cls.proposal_id,
+                path=cls.path,
+                preimage_sha256=preimage_sha,
+                after_sha256=after_sha,
+            )
+            record["bus"] = {"worldline": bus_wl, "reason": bus_reason}
+            beat.write(layout.run_dir, "recorded", cycle_id, os.getpid())
+            return _Cycle(_commit_row(layout, record, remember=(cls.proposal_id, preimage_sha)))
     record = keep_record(
         run_id=layout.run_dir.name,
         cycle_id=cycle_id,
@@ -494,6 +538,8 @@ def _one_cycle(layout: Layout, args, registry: tuple, rows: list[dict], beat: He
         proposal_id=cls.proposal_id,
         duration_ms=int((time.monotonic() - started) * 1000),
     )
+    if bus_wl is not None:
+        record["bus"] = {"worldline": bus_wl, "verdict": "kept"}
     fresh = _commit_row(layout, record, remember=(cls.proposal_id, preimage_sha))
     beat.write(layout.run_dir, "recorded", cycle_id, os.getpid())
     _crash_at("after-audit")
@@ -510,6 +556,9 @@ def _run_catalog(args, registry: tuple, run_id: str, run_dir: Path, aura_bin, au
     cycles = 2 if args.cycles is None else args.cycles
     beat = Heartbeat()
     set_git_log(run_dir / "cycles" / "0.log")
+    # Opt-in bus session (AM_BUS_WORKSPACE): one peer for the whole run;
+    # close() withdraws any pending trial and detaches (aura-maintainer#1).
+    bus = RepoBus(aura_bin)
     try:
         rows = load_audit(run_dir / "audit.jsonl")
         if rows and _bad_schema(rows):
@@ -544,7 +593,7 @@ def _run_catalog(args, registry: tuple, run_id: str, run_dir: Path, aura_bin, au
                 return _finish(run_id, run_dir, rows, stopped_early=True)
 
         while not _stop(rows, cycles, bool(args.dry_run)):
-            outcome = _one_cycle(layout, args, registry, rows, beat)
+            outcome = _one_cycle(layout, args, registry, rows, beat, bus)
             rows = outcome.rows
             if outcome.materialize_failed:
                 print(f"run={run_id} exit=3 cycles_spawned=0 audit={run_dir / 'audit.jsonl'}")
@@ -553,6 +602,7 @@ def _run_catalog(args, registry: tuple, run_id: str, run_dir: Path, aura_bin, au
                 return _finish(run_id, run_dir, rows, stopped_early=True)
         return _finish(run_id, run_dir, rows, stopped_early=False)
     finally:
+        bus.close()
         set_git_log(None)
 
 

@@ -28,7 +28,10 @@
 (define *prefix*
   "(lambda (dgets dsets dhits dmisses devicted nkeys dexpired avg_ttl keys_ttl)")
 (define *deny*
-  '("ffi" "socket" "c-func" "read-file" "write-file" "getenv" "syscall" "plugin" ".so"))
+  '("ffi" "socket" "c-func" "read-file" "write-file" "getenv" "syscall" "plugin" ".so"
+    ;; the bus is the inter-tool gate; a proposal body must not reach it
+    ;; (aura-maintainer#1): verdicts and constraints stay outside the body
+    "bus:"))
 
 (define *req* #f)
 (define *fixtures* '())
@@ -108,12 +111,12 @@
       (has-num? (cdr lst) n))))
 
 (define (locate)
-  (let ((nid (try (workspace:find-define "choose-fn") (catch (e) #f)))
-        (defs (try (query:defines "choose-fn") (catch (e) '()))))
+  (let ((nid (try (query :find-define "choose-fn") (catch (e) #f)))
+        (defs (try (query :defines "choose-fn") (catch (e) '()))))
     (if (and (number? nid) (>= nid 0) (has-num? defs nid))
       (hash "binding" "choose-fn"
             "node_id" nid
-            "query" "workspace:find-define"
+            "query" "query:find-define"
             "defines_agree" #t
             "status" "hit")
       #f)))
@@ -302,7 +305,7 @@
 (define (empty-prov) (hash "mutation_id" 0 "schema" 1914))
 
 (define (do-restore snap pid baseline-rows)
-  (let ((ok (try (ast:restore snap) (catch (e) #f))))
+  (let ((ok (try (mutate :restore snap) (catch (e) #f))))
     (if (not (equal? ok #t))
       (if (string=? pid "probe:broken")
         (try (hot-strategy:heal!) (catch (e) #f))
@@ -342,7 +345,7 @@
          (body (hash-ref *proposal* "body" ""))
          (base (tally))
          (bfit (fitness-score))
-         (snap (ast:snapshot (string-append "cycle-"
+         (snap (mutate :snapshot (string-append "cycle-"
                               (number->string (hash-ref *req* "cycle_id" 0))
                               "-pre"))))
     (if (or (not (number? snap)) (< snap 0))
@@ -360,6 +363,8 @@
                 (uninstalled-rebind loc snap base pid
                                     "ROLLBACK" "proposal:rebind-rejected"
                                     "proposal-rebind-leaked")))
+            ;; the bus worldline opens with the trial (aura-maintainer#1)
+            (if *mbus-on* (set! *mbus-wl* (mbus:trial)))
             (let ((ev (try (begin (eval-current) #t) (catch (e) #f))))
               (if (not ev)
                 (finish "PATH_BROKEN" "proposal-eval" "path-broken" loc snap
@@ -384,9 +389,43 @@
                                               "trial_fitness" tfit
                                               "baseline_rows" (hash-ref base "rows")
                                               "trial_rows" (hash-ref trial "rows")))))
+                      (if *mbus-on*
+                          (mbus:evidence (hash-ref *req* "cycle_id" 0)
+                                         (hash-ref loc2 "node_id" 0) tscore))
                       (decide loc2 snap prov delta warnings tests pid base trial keep bfit tfit))))))))))))
 
+; The cycle's audit row is the single exit: settle the bus worldline here
+; (KEEP settles in keep-live before the install; anything else rolls the
+; trial back), then detach. A crash never reaches this point — the
+; coordinator's disconnect semantics withdraw the pending trial instead.
+(define finish-inner finish)
+(define (finish decision reason outcome locator snap prov delta warnings tests)
+  (if (and *mbus-on* (>= *mbus-wl* 0))
+      (begin
+        (if (and (not (string=? decision "KEEP")) (not *mbus-rejected*)
+                 (not (string=? outcome "rejection")))
+            (mbus:verdict #f 0))
+        (mbus:finish)))
+  (finish-inner decision reason outcome locator snap prov delta warnings tests))
+
+; ---------------------------------------------------------------- bus face
+; Opt-in (AM_BUS_WORKSPACE=N): the cycle's trial, evidence and verdict go
+; on the target workspace's bus (aura-maintainer#1, aura#5128). Without it
+; every mbus call is a no-op and the cycle is byte-identical.
+(define *mbus-ws*
+  (let ((v (getenv "AM_BUS_WORKSPACE")))
+    (if (and (string? v) (string->number v)) (string->number v) 0)))
+(define *mbus-on* #f)
+(define *mbus-wl* -1)
+(define *mbus-rejected* #f)
+(if (> *mbus-ws* 0)
+    (try (begin (load "agent/bus.aura")
+                (if (bus:ok? (mbus:start *mbus-ws*)) (set! *mbus-on* #t)))
+         (catch (e) #f)))
+
 (define (with-restore decision reason outcome loc snap prov delta warnings tests pid base)
+  (if (and *mbus-on* (>= *mbus-wl* 0) (not *mbus-rejected*))
+      (mbus:verdict #f 0))
   (let ((restored (do-restore snap pid (hash-ref base "rows"))))
     (cond
       ((and (string? restored) (string=? restored "eval-failed"))
@@ -412,6 +451,19 @@
        (finish "PATH_BROKEN" "restore-eval-failed" "path-broken" loc snap prov delta warnings tests)))))
 
 (define (keep-live reason loc snap prov delta warnings tests trial pid base)
+  ;; The bus gate runs before the live install: KEEP executes the
+  ;; coordinator's current constraint set; a rejection restores the
+  ;; champion and downgrades the cycle — no local bypass.
+  (if (and *mbus-on* (>= *mbus-wl* 0))
+      (let ((v (mbus:verdict #t (hash-ref trial "score"))))
+        (if (and (string? v) (starts-with? v "constraint-rejected"))
+            (begin (set! *mbus-rejected* #t)
+                   (with-restore "ROLLBACK" "bus-constraint-rejected" "rejection"
+                                 loc snap prov delta warnings tests pid base))
+            (keep-live-inner reason loc snap prov delta warnings tests trial pid base)))
+      (keep-live-inner reason loc snap prov delta warnings tests trial pid base)))
+
+(define (keep-live-inner reason loc snap prov delta warnings tests trial pid base)
   (let ((reg (register-live (hash-ref *proposal* "body" "")))
         (installed (tally)))
     (if (and reg (rows-same? (hash-ref trial "rows") (hash-ref installed "rows")))
