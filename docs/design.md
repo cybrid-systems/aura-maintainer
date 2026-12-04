@@ -778,7 +778,7 @@ Aura 准入（以后 LLM 也必须经过）：
 LLM 插件 **不** 在 v1 实现。接口预留如下，避免以后把密钥和 HTTP 做进循环核心：
 
 - 模块路径以后才添加：`harness/proposers/llm.py`。v1 的 `harness/proposers/__init__.py` 只导出 `RulesProposer`。
-- 模型名字符串：`MiniMax-M3`。密钥文件路径：`~/code/keys/minimax`。运行时读取，不得写入审计、日志、曲线或本设计。本设计不记录密钥内容，实现 PR 也不得把文件内容提交进仓库。
+- 模型名字符串：`MiniMax-M4`。密钥文件路径：`~/code/keys/minimax`。运行时读取，不得写入审计、日志、曲线或本设计。本设计不记录密钥内容，实现 PR 也不得把文件内容提交进仓库。
 - 失败（缺文件、超时 30s、输出不是字符串、语法门失败）→ 返回 `None`，cycle 记 `IDLE` `reason=proposer-unavailable`，**不** 改 champion，**不** 记 `PATH_BROKEN`。
 - 输出仍是一份 body 加 `proposal_id`，不是直接调用 `mutate:rebind`。变异只发生在 Aura 的同一条路径上。
 - 启用条件是 Overview 里的四条门槛，外加显式 `--proposer llm`。默认 `--proposer rules`。
@@ -1002,14 +1002,14 @@ v1 采纳「变异对象是这一份 workspace 定义，而不是磁盘上的文
 
 - 文件：`harness/proposers/llm.py`、`harness/proposers/__init__.py`、`docs/design.md` 的启用说明
 - 依赖：PR5 的四条门槛已有一份真实报告；**不** 依赖 PR7 的 24h 也可以，但门槛 3 要求至少数百 cycle 的那份报告存在
-- 改动：`--proposer llm` 才导入该模块。读取 `~/code/keys/minimax`，模型名 `MiniMax-M3`，30s 超时，输出只作为 body 进入 `propose-accept?`。除 4.5 的子串绊线外，还要解析 lambda，调用头必须落在允许表（含 `*`）里，否则不 rebind。通过之后仍走 PR5 的 rebind / 夹具 / restore / `eval-current`。密钥不进日志。缺密钥时 `IDLE` `proposer-unavailable`，exit 0。v1 不导入这个模块，也不读取密钥文件。
+- 改动：`--proposer llm` 才导入该模块。读取 `~/code/keys/minimax`，模型名 `MiniMax-M4`，30s 超时，输出只作为 body 进入 `propose-accept?`。除 4.5 的子串绊线外，还要解析 lambda，调用头必须落在允许表（含 `*`）里，否则不 rebind。通过之后仍走 PR5 的 rebind / 夹具 / restore / `eval-current`。密钥不进日志。缺密钥时 `IDLE` `proposer-unavailable`，exit 0。v1 不导入这个模块，也不读取密钥文件。
 - 单独验证：无密钥文件时 `--proposer llm --cycles 1` 不崩溃、不 KEEP、审计 reason 为 `proposer-unavailable`。用一个假的本地桩（不接真网）返回含 `socket` 的 body，断言语法门拒绝且 champion sha 不变。另一条桩返回调用头不在允许表里的 body（例如 `c-func`），同样拒绝。本 PR 不在 v1 里程碑内，评审可以拒。
 
 ## 实现注记
 
 Soak 默认关闭。不传 `--hours` 时，目录耗尽就停，不空转心跳。`--hours` 且目录已空时，Python 按最多 60 秒一段睡觉，每一秒重写 `heartbeat.json`（`phase=idle`），这段时间不启动 Aura。健康探针默认每 1800 秒最多一次，tried 键是 `health-<n>|*`，不放回改进队列。`--health-every 0` 才会在每个空闲槽跑一次探针。
 
-`--proposer` 默认 `rules`。只有 `--proposer llm` 才导入 `harness/proposers/llm.py`。密钥文件是 `~/code/keys/minimax`，模型 `MiniMax-M3`，端点 `https://api.minimaxi.com/v1/chat/completions`，超时 30 秒。实现不把密钥写入进程环境。缺密钥或调用失败是 `IDLE` `proposer-unavailable`。桩环境变量 `AM_LLM_STUB_BODY` 只给测试用，不走网络。调用头允许表在子串绊线之外，只用于这条 LLM 路径；闭集里的 `probe:broken` 仍按 harness 写入的 `controls.broken_body` 放行。
+`--proposer` 默认 `rules`。只有 `--proposer llm` 才导入 `harness/proposers/llm.py`。密钥文件是 `~/code/keys/minimax`，模型 `MiniMax-M4`，端点 `https://api.minimaxi.com/v1/chat/completions`，超时 30 秒。实现不把密钥写入进程环境。缺密钥或调用失败是 `IDLE` `proposer-unavailable`。桩环境变量 `AM_LLM_STUB_BODY` 只给测试用，不走网络。调用头允许表在子串绊线之外，只用于这条 LLM 路径；闭集里的 `probe:broken` 仍按 harness 写入的 `controls.broken_body` 放行。
 
 当前构建的 `mutate:rebind` 会在类型检查里拒绝 `choose_broken` 的未绑定调用，返回值不是 `#t`，坏 body 不会装上。`probe:broken` 在这条路径上记 `PROBE_OK` `reason=broken-rejected`：拒绝之后现场夹具必须仍等于变异前的 baseline，然后再 `ast:restore` + `eval-current`。若拒绝之后闭包已经变了，才是 `PATH_BROKEN` `broken-reject-leaked`。能装上的旧运行时仍走「每行 throw」那条 `broken-threw`。
 
