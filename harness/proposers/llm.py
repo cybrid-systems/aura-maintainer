@@ -13,7 +13,7 @@ import json
 import urllib.request
 from pathlib import Path
 
-MODEL = "MiniMax-M3"
+MODEL = "MiniMax-M4"
 BASE_URL = "https://api.minimaxi.com/v1"
 CHAT_URL = BASE_URL + "/chat/completions"
 DEFAULT_KEY_FILE = Path.home() / "code" / "keys" / "minimax"
